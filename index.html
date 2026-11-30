@@ -769,11 +769,11 @@
     margin:0 0 22px;
     overflow:hidden;
   }
-  .author-img{width:30%; max-width:130px; height:auto; flex:none; display:block;}
+  .author-img{width:30%; max-width:130px; height:auto; flex:none; display:block; border-radius:20px; margin-bottom:14px;}
   .author-text{flex:1; padding:0 0 16px; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:calc(14px * var(--ts)); line-height:1.45; color:var(--ink);}
   .author-text b{display:block; font-size:calc(16px * var(--ts)); margin-bottom:4px;}
   .tractor-card{text-align:center; margin:4px 0 26px; position:relative; z-index:1;}
-  .tractor-img{width:min(82%, 360px); height:auto;}
+  .tractor-img{width:min(82%, 360px); height:auto; border-radius:26px;}
   .brain-between .tractor-img{width:min(70%, 300px); max-height:420px; object-fit:cover; border-radius:26px;}
 .tractor-cap{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; font-size:calc(13px * var(--ts)); color:var(--ink-soft); margin-top:2px;}
 
@@ -946,7 +946,7 @@
 .cal-brand{font-size:clamp(10px, 3.1vw, 13px); font-weight:700; opacity:.95; white-space:nowrap}
 .cal-top > div{min-width:0}
 .cal-top .cal-cat{margin-left:auto; font-size:36px}
-.daily-cal-btn{margin-top:10px; width:100%; display:flex; align-items:center; justify-content:center; gap:8px; text-align:center;}
+.daily-cal-btn{margin:10px auto 0; width:100%; max-width:none; display:flex; align-items:center; justify-content:center; gap:8px; text-align:center;}
 #calOverlay{position:fixed; inset:0; z-index:100; background:rgba(30,24,70,.55); display:flex; align-items:center; justify-content:center; padding:12px; overflow:auto}
 .cal-card{background:linear-gradient(160deg,#6b5bd6,#b8a8f5); border-radius:28px; padding:18px; width:100%; max-width:430px; color:#3b3270; max-height:100%; overflow:auto}
 .cal-top{display:flex; align-items:center; gap:12px; color:#fff; margin-bottom:12px}
@@ -1023,7 +1023,7 @@
 .unit-lesson:disabled{opacity:.5; cursor:default;}
 .next-banner{display:block; width:max-content; max-width:calc(100% - 24px); margin:0 auto -14px; border:none; cursor:pointer; position:relative; z-index:3;}
 .daily-actions{display:flex; gap:8px; margin-top:10px;}
-.daily-actions .btn{flex:1 1 0; width:auto; margin:0; min-width:0; padding:12px 4px; font-size:calc(12px * var(--ts, 1)); line-height:1.15;}
+.daily-actions .btn{flex:1 1 0; width:auto; max-width:none; margin:0; min-width:0; padding:12px 4px; font-size:calc(12px * var(--ts, 1)); line-height:1.15;}
 .daily-next-btn{background:var(--hot-soft); color:var(--hot-dark); border:2px solid #ffc89a; font-weight:800;}
 .streak-bar .sb-next{background:var(--hot); margin-left:6px;}
 .streak-bar{gap:6px; font-size:13px;}
@@ -1310,6 +1310,17 @@ function answerVariants(a){
   const d = t.match(/^(.+?)\s+(de|d['’]|du|des)$/i);
   if(d) out.push(d[1]);
   return out;
+}
+const FUNCTION_WORDS = new Set('le la les l un une des du de d au aux à a et ou où que qui quoi ne n pas je j tu il elle on nous vous ils elles me m te t se s mon ma mes ton ta tes son sa ses ce cet cette ces est sont suis es ai as avons avez ont en y dans sur sous pour avec par mais donc si ni'.split(' '));
+function trailingExtraOk(built, ex){
+  if(!ex || !ex.isSentence || !ex.answer) return false;
+  const norm = t => String(t).toLowerCase().replace(/[’']/g, "'").replace(/[.,!?…]/g, '').replace(/\s+/g, ' ').trim();
+  const b = norm(built), a = norm(ex.answer);
+  if(!b.startsWith(a + ' ')) return false;
+  const rest = b.slice(a.length + 1).trim();
+  if(!rest || rest.includes(' ')) return false;                       // exactly one extra word
+  if(FUNCTION_WORDS.has(rest)) return false;                          // articles, prepositions, pronouns... at the end are wrong
+  return (ex.chips || []).some(c => norm(c) === rest);                // and it has to be one of the offered tiles
 }
 function answersMatch(given, expected){
   const g = baseNormalize(stripTerminalPunct(given));
@@ -1762,6 +1773,14 @@ function buildQueue(lessonIdx){
   return shuffledQueue;
 }
 
+function partitiveAlts(fr){
+  const t = (fr || '').trim(); let m;
+  if((m = t.match(/^de la (.+)$/i))) return ['la ' + m[1]];
+  if((m = t.match(/^de l[’'](.+)$/i))) return ['l’' + m[1], "l'" + m[1]];
+  if((m = t.match(/^du (.+)$/i))) return ['le ' + m[1]];
+  if((m = t.match(/^des (.+)$/i))) return ['les ' + m[1]];
+  return [];
+}
 let UA_TO_FR = null;
 function sameUaFrench(word){        // other French words with the very same Ukrainian translation
   if(!UA_TO_FR){ UA_TO_FR = new Map(); LESSONS.forEach(l => l.forEach(w => { const k = w.ua; if(!UA_TO_FR.has(k)) UA_TO_FR.set(k, []); UA_TO_FR.get(k).push(w.fr_clean); })); }
@@ -1865,7 +1884,7 @@ function buildExerciseByType(type, word, pool, lessonIdx){
       type:'type', direction:'ua_fr', word,
       prompt: word.ua,
       kicker: T('Напиши французькою'),
-      answerAccept: word.fr_clean.split(',').map(s=>s.trim()).filter(Boolean).concat(word.fr_accept || []).concat(sameUaFrench(word))
+      answerAccept: word.fr_clean.split(',').map(s=>s.trim()).filter(Boolean).concat(word.fr_accept || []).concat(sameUaFrench(word)).concat(partitiveAlts(word.fr_clean))
     };
   }
   if(type === 'wordbank_phrase'){
@@ -1878,7 +1897,7 @@ function buildExerciseByType(type, word, pool, lessonIdx){
       chips: chips,
       answer: cleanPhrase,
       speakText: word.fr_clean,
-      alt: (word.fr_accept || [])
+      alt: (word.fr_accept || []).concat(partitiveAlts(word.fr_clean))
     };
   }
   if(type === 'wordbank_sentence'){
@@ -4165,7 +4184,7 @@ function renderWordbank(ex, body){
     replay.disabled = false;
     chipEls.forEach(c=>c.disabled = true);
     const built = placedOrder.map(p=>p.word).join(' ');
-    const correct = answersMatch(built, ex.answer) || (ex.alt || []).some(a => answersMatch(built, a));
+    const correct = answersMatch(built, ex.answer) || (ex.alt || []).some(a => answersMatch(built, a)) || trailingExtraOk(built, ex);
     Array.from(target.children).forEach(c=>{
       c.disabled = true;
       c.style.borderColor = correct ? 'var(--green)' : 'var(--red)';
