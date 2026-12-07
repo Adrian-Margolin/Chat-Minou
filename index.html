@@ -1950,7 +1950,7 @@ function renderExerciseInner(){
   const body = document.getElementById('exBody');
   body.innerHTML = '';
   if(ex.type === 'interlude'){ renderInterlude(ex, body); return; }
-  setTimeout(()=>{ try{ warmSpeech(warmTargets(ex)); }catch(e){} }, 400);     // prepare the sounds of this card in idle time
+  setTimeout(()=>{ try{ warmSpeech([ex, currentQueue[queuePos + 1], currentQueue[queuePos + 2]].filter(Boolean).flatMap(warmTargets)); }catch(e){} }, 400);     // prepare the sounds of this card in idle time
   if(ex.retry || ex.phase === 'review'){
     const badge = document.createElement('div');
     badge.className = 'ex-phase ' + (ex.retry ? 'retry' : 'review');
@@ -2042,7 +2042,7 @@ const PIPER_ORT_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist
 const PIPER_ORT_SIZE_LABEL = T('до ≈ 11 МБ');
 /* Default place the Piper models are downloaded from (editable in the menu under "Додатково"). */
 const PIPER_DEFAULT_BASE = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/';
-const PIPER_USE_WORKER = false;   // false = old behaviour (main thread); switched off automatically if the worker fails
+const PIPER_USE_WORKER = true;    // synthesis in its own thread; falls back to the main thread if the worker cannot start
 const PIPER_NO_DOT_AFTER_NASAL = false;   // true = no final full stop after a word ending in a nasal vowel (try if "maison" gets an artefact)
 const PIPER_LENGTH_FACTOR = 1.08;  // >1 = slightly slower speech (friendlier for learners)
 
@@ -2270,7 +2270,7 @@ async function piperDownload(v, onProgress, signal){
 async function piperRemove(v){
   try{ await idbDel(v.id); }catch(e){}
   piperMem.delete(v.id);
-  if(piper.active && piper.active.id === v.id){ try{ await piper.active.session.release(); }catch(e){} piper.active = null; }
+  if(piper.active && piper.active.id === v.id){ try{ await piper.active.release(); }catch(e){} piper.active = null; }
   piper.have[v.id] = false;
   for(const k of [...ttsCache.keys()]) if(k.startsWith(v.id + '|')) ttsCache.delete(k);
 }
@@ -2279,7 +2279,7 @@ function piperConfigureOrt(){
   const e = window.ort.env.wasm;
   if(!e.wasmPaths) e.wasmPaths = PIPER_ORT_BASE;
   e.numThreads = 1;   // multi-threading needs cross-origin isolation, not available on a plain page
-  e.proxy = PIPER_USE_WORKER;   // inference runs in onnxruntime's own worker thread: the page stays responsive on weak phones
+  e.proxy = false;   // inference runs in onnxruntime's own worker thread: the page stays responsive on weak phones
 }
 function loadOrt(){
   if(window.ort && window.ort.InferenceSession){ piperConfigureOrt(); return Promise.resolve(window.ort); }
@@ -2300,22 +2300,99 @@ async function piperSession(v){
   piperLoading = piperLoad(v);
   try{ return await piperLoading; } finally { piperLoading = null; }
 }
-async function piperLoad(v){
-  if(piper.active && piper.active.id === v.id) return piper.active;
-  let rec = piperMem.get(v.id);
-  if(!rec){ try{ rec = await idbGet(v.id); }catch(e){} }
-  if(!rec) throw noModelError();
+let piperWorkerOff = !PIPER_USE_WORKER || typeof Worker === 'undefined';
+let piperWorkerFails = 0;
+/* The code of the worker (turned into a Blob below, so it needs no extra file). */
+function piperWorkerMain(){
+  let session = null;
+  self.onmessage = async e => {
+    const m = e.data;
+    try{
+      if(m.cmd === 'load'){
+        importScripts(m.base + 'ort.wasm.min.js');
+        ort.env.wasm.wasmPaths = m.base; ort.env.wasm.numThreads = 1; ort.env.wasm.proxy = false;
+        session = await ort.InferenceSession.create(new Uint8Array(m.model), { executionProviders:['wasm'], graphOptimizationLevel:'all' });
+        self.postMessage({ n: m.n });
+      } else {
+        const T64 = a => new ort.Tensor('int64', BigInt64Array.from(a, x => BigInt(x)), [1, a.length]);
+        const feeds = { input: T64(m.ids), input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(m.ids.length)]), [1]), scales: new ort.Tensor('float32', m.scales, [3]) };
+        if(session.inputNames.includes('sid')) feeds.sid = new ort.Tensor('int64', BigInt64Array.from([BigInt(0)]), [1]);
+        const out = await session.run(feeds);
+        const data = Float32Array.from(out[session.outputNames[0]].data);
+        self.postMessage({ n: m.n, data }, [data.buffer]);
+      }
+    }catch(err){ self.postMessage({ n: m.n, error: String(err && err.message || err) }); }
+  };
+}
+async function piperWorkerSession(v, rec){
+  const url = URL.createObjectURL(new Blob(['(' + piperWorkerMain.toString() + ')()'], { type:'text/javascript' }));
+  const w = new Worker(url);
+  const waiting = new Map(); let n = 0, dead = false;
+  const self_ = { id: v.id, cfg: rec.cfg };
+  const kill = err => {
+    if(dead) return; dead = true;
+    w.terminate(); URL.revokeObjectURL(url);          // terminating also frees all the memory of the model
+    for(const p of waiting.values()) p.rej(err);
+    waiting.clear();
+    if(piper.active === self_) piper.active = null;   // the next request starts a fresh worker
+  };
+  const call = (msg, ms, transfer) => new Promise((res, rej)=>{
+    if(dead) return rej(new Error('worker closed'));
+    const id = ++n;
+    const t = setTimeout(()=> kill(new Error('worker timeout')), ms);
+    waiting.set(id, { res: x => { clearTimeout(t); res(x); }, rej: x => { clearTimeout(t); rej(x); } });
+    w.postMessage(Object.assign({ n: id }, msg), transfer || []);
+  });
+  w.onmessage = e => {
+    const p = waiting.get(e.data.n); if(!p) return;
+    waiting.delete(e.data.n);
+    if(e.data.error) p.rej(new Error(e.data.error)); else p.res(e.data.data);
+  };
+  w.onerror = ()=> kill(new Error('worker error'));
+  self_.run = async (ids, scales) => {
+    try{ const d = await call({ cmd:'run', ids, scales }, 30000); piperWorkerFails = 0; return d; }
+    catch(e){ if(++piperWorkerFails >= 2) piperWorkerOff = true; kill(e); throw e; }
+  };
+  self_.release = async ()=> kill(new Error('worker closed'));
+  try{
+    const base = new URL(PIPER_ORT_BASE, location.href).href;
+    await call({ cmd:'load', base, model: rec.model }, 60000, piperMem.has(v.id) ? [] : [rec.model]);
+  }catch(e){ kill(e); throw e; }
+  return self_;
+}
+async function piperMainSession(v, rec){
   const ort = await loadOrt();
-  if(piper.active){ try{ await piper.active.session.release(); }catch(e){} piper.active = null; }
-  const mk = ()=> ort.InferenceSession.create(new Uint8Array(rec.model), { executionProviders:['wasm'], graphOptimizationLevel:'all' });
-  let session;
-  try{ session = await mk(); }
-  catch(e){
-    if(!ort.env.wasm.proxy) throw e;
-    console.warn('onnxruntime worker failed, falling back to the main thread', e);
-    ort.env.wasm.proxy = false; session = await mk();
+  const session = await ort.InferenceSession.create(new Uint8Array(rec.model), { executionProviders:['wasm'], graphOptimizationLevel:'all' });
+  return {
+    id: v.id, cfg: rec.cfg,
+    release: ()=> session.release(),
+    run: async (ids, scales) => {
+      const feeds = {
+        input: new ort.Tensor('int64', BigInt64Array.from(ids, x => BigInt(x)), [1, ids.length]),
+        input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
+        scales: new ort.Tensor('float32', scales, [3])
+      };
+      if(session.inputNames.includes('sid')) feeds.sid = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
+      const out = await session.run(feeds);
+      return Float32Array.from(out[session.outputNames[0]].data);
+    }
+  };
+}
+async function piperLoad(v){
+  const read = async ()=> piperMem.get(v.id) || await idbGet(v.id).catch(()=> null);
+  let rec = await read();
+  if(!rec) throw noModelError();
+  if(piper.active){ try{ await piper.active.release(); }catch(e){} piper.active = null; }
+  if(!piperWorkerOff){
+    try{ return piper.active = await piperWorkerSession(v, rec); }
+    catch(e){
+      console.warn('Voice worker failed, using the main thread', e);
+      piperWorkerOff = true;
+      rec = await read();          // the first copy was handed over to the worker
+      if(!rec) throw noModelError();
+    }
   }
-  return piper.active = { id: v.id, session, cfg: rec.cfg };
+  return piper.active = await piperMainSession(v, rec);
 }
 
 /* IPA from the embedded eSpeak (French). text_to_phonemes(text, 1) -> IPA, "_" between
@@ -2351,11 +2428,11 @@ function piperIds(ipa, map){
   return ids;
 }
 async function piperRender(v, text){
-  const { session, cfg } = await piperSession(v);
+  const model = await piperSession(v);
+  const cfg = model.cfg;
   await initEspeak();
   if(!espeak.ready) throw new Error(T('eSpeak (фонемізатор) недоступний'));
   espeakApply(ESPEAK_DEFAULT);
-  const ort = window.ort;
   const sr = cfg.audio.sample_rate, inf = cfg.inference || {};
   const scales = Float32Array.from([inf.noise_scale ?? 0.667, (inf.length_scale ?? 1) * PIPER_LENGTH_FACTOR, inf.noise_w ?? 0.8]);
   const pieces = [];
@@ -2365,14 +2442,7 @@ async function piperRender(v, text){
     const closed = (/[.!?;:]\s*$/.test(sent) ? sent : sent.trim() + (noDot ? '' : '.')).replace(/\?+\s*$/, '??');   // a final full stop makes Piper pronounce the last consonant (parc, verte); \"??\" gives a question its rising tone
     const ids = piperIds(piperPhonemize(closed), cfg.phoneme_id_map);
     if(ids.length < 5) continue;
-    const feeds = {
-      input: new ort.Tensor('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]),
-      input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
-      scales: new ort.Tensor('float32', scales, [3])
-    };
-    if(session.inputNames.includes('sid')) feeds.sid = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
-    const out = await session.run(feeds);
-    pieces.push(Float32Array.from(out[session.outputNames[0]].data));
+    pieces.push(await model.run(ids, Array.from(scales)));
   }
   if(!pieces.length) return null;
   const gap = Math.floor(sr * 0.15);
@@ -3250,10 +3320,12 @@ function warmSpeech(texts){
   const gen = ++warmGen;
   const voice = currentVoice();
   let todo = Array.from(new Set(texts.map(x => ttsNormalize(x)).filter(Boolean)));
-  if(IS_IOS && voice.engine === 'piper') todo = todo.slice(0, 1);   // synthesis blocks the screen: prepare only the first (whole) phrase
+  let made = 0;
   const step = ()=>{
     if(gen !== warmGen || !todo.length) return;
     try{ if(navigator.scheduling && navigator.scheduling.isInputPending && navigator.scheduling.isInputPending()){ setTimeout(step, 150); return; } }catch(e){}
+    if(IS_IOS && piperWorkerOff && voice.engine === 'piper' && made >= 1) return;   // no worker: synthesis blocks the screen, prepare one phrase only
+    made++;
     const clean = todo.shift();
     Promise.resolve().then(()=> ttsRender(voice, clean))
       .catch(()=> (voice.engine === 'piper' ? ttsRender(ESPEAK_DEFAULT, clean) : null))      // no Piper model yet: prepare the stand-in voice that will really be used
